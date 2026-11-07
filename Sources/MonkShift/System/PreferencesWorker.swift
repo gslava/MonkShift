@@ -99,7 +99,8 @@ actor PreferencesWorker {
                     ? "Some icons or widgets are still shown. Enable to hide them on the desktop and in Stage Manager."
                     : nil)
         case .reduceMotion:
-            return FeatureState(enabled: try reduceMotion.get().read())
+            return FeatureState(enabled: try reduceMotion.get().read(),
+                detail: "Opens System Settings and changes its Reduce Motion switch using MonkShift’s existing Accessibility access.")
         case .grayscale:
             let state = try colorFilter.get().read()
             return FeatureState(enabled: state.enabled && state.type == 1)
@@ -128,7 +129,7 @@ actor PreferencesWorker {
         throw MonkError("Could not capture preference keys for \(feature.title).")
     }
 
-    func apply(_ feature: Feature, intensity: Double) throws {
+    func apply(_ feature: Feature, intensity: Double) async throws {
         switch feature {
         case .instantDock:
             try write(dock, "autohide-delay", 0.0)
@@ -139,13 +140,13 @@ actor PreferencesWorker {
         case .hideRecentApps: try write(windowManager, "AutoHide", true)
         case .oneWindowAtATime: try setWindowGrouping(.singleWindow)
         case .hideDesktopItems: try setDesktopItemsHidden(true)
-        case .reduceMotion: try reduceMotion.get().set(enabled: true)
+        case .reduceMotion: try await reduceMotion.get().set(enabled: true)
         case .grayscale: try colorFilter.get().apply(intensity: intensity)
         default: throw MonkError("\(feature.title) does not use the preferences backend.")
         }
     }
 
-    func disable(_ feature: Feature) throws {
+    func disable(_ feature: Feature) async throws {
         switch feature {
         case .instantDock:
             try write(dock, "autohide-delay", nil)
@@ -154,7 +155,7 @@ actor PreferencesWorker {
         case .hideRecentApps: try write(windowManager, "AutoHide", false)
         case .oneWindowAtATime: try setWindowGrouping(.allWindows)
         case .hideDesktopItems: try setDesktopItemsHidden(false)
-        case .reduceMotion: try reduceMotion.get().set(enabled: false)
+        case .reduceMotion: try await reduceMotion.get().set(enabled: false)
         case .grayscale: try colorFilter.get().disable()
         default: throw MonkError("\(feature.title) does not use the preferences backend.")
         }
@@ -176,7 +177,7 @@ actor PreferencesWorker {
         }
     }
 
-    func restore(_ feature: Feature, from data: Data) throws {
+    func restore(_ feature: Feature, from data: Data) async throws {
         if let (domain, keys) = keys(feature) {
             guard let values = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
                 throw MonkError("Invalid saved preference data. The restore file has been preserved.")
@@ -190,7 +191,7 @@ actor PreferencesWorker {
         } else if feature == .grayscale {
             try colorFilter.get().restore(JSONDecoder().decode(ColorFilterAPI.State.self, from: data))
         } else if feature == .reduceMotion {
-            try reduceMotion.get().set(enabled: JSONDecoder().decode(Bool.self, from: data))
+            try await reduceMotion.get().restore(from: data)
         } else { throw MonkError("Could not restore preference keys for \(feature.title).") }
     }
 

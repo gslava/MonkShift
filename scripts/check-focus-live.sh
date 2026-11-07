@@ -30,6 +30,7 @@ trap 'exit 143' TERM
 swiftc -parse-as-library -module-cache-path "$CLANG_MODULE_CACHE_PATH" \
     -I "$MONK_FOCUS_BIN_DIR/Modules" "$MONK_FOCUS_BIN_DIR/MonkShiftCore.build/"*.o \
     Sources/MonkShift/System/PreferencesWorker.swift Sources/MonkShift/System/ReduceMotionAPI.swift \
+    Sources/MonkShift/System/ReduceMotionUIController.swift \
     Sources/MonkShift/System/ColorFilterAPI.swift Tests/MonkShiftManualTests/FocusExitLiveCheck.swift \
     -o "$MONK_FOCUS_BIN"
 "$MONK_FOCUS_BIN" --check "$MONK_FOCUS_DIR"

@@ -49,7 +49,7 @@ import MonkShiftCore
                 if feature == .dimBackground {
                     rows.append(dimmingIntensityControl())
                     if !model.accessibility.granted {
-                        rows.append(item("accessibility", "Allow Accessibility for Dimming…", #selector(requestAccessibility)))
+                        rows.append(item("accessibility", "Allow Accessibility…", #selector(requestAccessibility)))
                     }
                 }
             }

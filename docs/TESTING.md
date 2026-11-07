@@ -21,8 +21,14 @@ replies. Command codes are compared with macOS's installed scripting dictionary
 for both Dock and menu bar reads/writes, including true and false values. Only
 permission failures suggest changing Automation access. These checks use temporary
 files, short-lived test subprocesses and a fake event transport; no real Apple
-Events are sent. Reduce Motion accessors are replaced with fakes to check
-enable/disable/restoration and rejected writes without changing the OS. Desktop
+Events are sent. Reduce Motion uses a fake System Settings Accessibility tree to
+check enable/disable/restoration, idempotence, exact identifiers, localized labels,
+ambiguous/missing/disabled controls, cyclic trees, delayed UI loading/confirmation,
+access revocation, cancellation, native/UI state disagreement, legacy snapshots
+and failed restoration retried after restart. Missing access never opens Settings
+or presses a control. No permission prompt or protected preference write is used.
+Wallpaper checks cover
+delayed publication, bounded failure and cancellation without changing a wallpaper. Desktop
 visibility checks inject in-memory preference access into the real preferences
 worker. They cover all sixteen visibility combinations, invalid values, exact
 restoration of mixed Boolean/integer values and absent keys, ignored writes,

@@ -6,11 +6,20 @@
 
 The first-launch screen explains the permission and displays the open-source/offline labels. Click **Grant Automation Permission**, then allow **System Events** in the macOS prompt. All system controls and global shortcut actions remain gated until this permission is granted. After denial, open System Settings → Privacy & Security → Automation → MonkShift and enable System Events, then click **Check Again**.
 
-Accessibility is requested at normal startup solely to identify and observe the
-active window for background dimming. Denial leaves other controls usable.
+Accessibility is used to observe the active window for background dimming and
+to operate the actual Reduce Motion switch in System Settings. It is checked
+without a permission prompt when changing Reduce Motion. Unavailable access
+leaves the other controls usable.
 Enable MonkShift under System Settings → Privacy & Security → Accessibility,
 then press **Refresh**. Screen Recording and Input Monitoring are not requested;
 window titles, screenshots and keystrokes are not read.
+
+Reduce Motion opens System Settings → Accessibility → Display (Motion on newer
+macOS), finds its switch by identifier or an exact localized label, and presses
+it only when needed. Both the switch and the native system state must confirm
+the requested value. It uses MonkShift's existing Accessibility access and does
+not require Full Disk Access or ask for an additional permission. Missing access,
+unknown controls and failed confirmation leave the restore record available.
 
 Privacy state is checked before every mutation. Revocation blocks later actions,
 but saved restore records remain available after permission is granted again.
@@ -207,4 +216,4 @@ metadata and do not expose these actions. See Apple's
 
 ## Compatibility
 
-**Compatibility:** Dock, Stage Manager and desktop visibility preference keys, Reduce Motion setters and the color filter symbols are not stable public configuration APIs. Their actual visual effects require manual checks on each supported macOS version. Checkboxes read system preferences/API state, not screen pixels. A preference read-back confirms the stored value; it cannot prove the corresponding daemon rendered the effect. Missing symbols, failed writes and unknown states are shown explicitly. No SIP changes or administrator privileges are used.
+**Compatibility:** Dock, Stage Manager and desktop visibility preference keys, Reduce Motion getters/System Settings controls and the color filter symbols are version-sensitive. Their actual visual effects require manual checks on each supported macOS version. Checkboxes read system preferences/API state, not screen pixels. A preference read-back confirms the stored value; it cannot prove the corresponding daemon rendered the effect. Missing symbols, failed writes and unknown states are shown explicitly. No SIP changes or administrator privileges are used.

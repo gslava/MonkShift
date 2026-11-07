@@ -1,29 +1,22 @@
-## Fixes since v0.1.6
+## Fixes since v0.1.7
 
-**Version 0.1.7 · Build 8**
+**Version 0.1.8 · Build 9**
 
-- The background dimming slider is now disabled in both the window and menu
-  while **Dim background windows** is off. Enable the effect before adjusting
-  its intensity.
-- One-window profiles retain an explicitly saved **Hide recent apps** choice
-  when reapplied, switched or reopened after restart. Stage Manager remains
-  enabled, and profiles without a saved recent-app choice still default to
-  hiding recent apps.
-- Unavailable settings saved as off no longer block unrelated profile changes.
-  Settings that a focus transition needs to change still require durable
-  snapshots before any mutation. Original restore baselines remain recoverable.
+- Reduce Motion now operates the actual System Settings switch using MonkShift's
+  existing Accessibility access. Full Disk Access is not required. The switch
+  and native system state must agree before a change is confirmed.
+- Applying and restoring black wallpaper now waits for macOS to publish the
+  requested wallpaper, avoiding false failures caused by delayed updates.
+- Added regression checks for control matching, denied/revoked access, delayed
+  confirmation, cancellation and restoration after restart.
 
 ## Verification
 
-171 automated checks passed on macOS 15.8.1 (Apple Silicon): 63 core,
-8 permission, 23 system and 77 UI/intent/observation checks. New regression
-coverage includes slider availability, profile round trips and restart,
-unavailable/failed reads, required snapshot failures and restoration.
-
-Light/dark fixture previews were inspected. Automated checks use fake settings
-and do not change macOS preferences or request permissions. Live visual behavior
-on macOS 14, Intel Macs and other display/Space configurations remains a separate
-manual verification step.
+182 automated checks passed on macOS 15.8.2 (Apple Silicon). Light/dark fixture
+previews were inspected. Tests use fake settings and do not request permissions
+or change macOS settings. Nine controls passed separate live state checks with
+baseline restoration. The new Reduce Motion UI path with granted Accessibility
+and live background dimming remain unverified; see `docs/SETTINGS_AUDIT.md`.
 
 ## Installation
 
@@ -40,5 +33,7 @@ brew upgrade --cask gslava/monkshift/monkshift
 
 MonkShift is ad-hoc signed and **not notarized**. If macOS blocks first launch,
 open **System Settings → Privacy & Security → Open Anyway**, then confirm **Open**
-if you trust the download. Grant Automation access to System Events;
-Accessibility is needed for background dimming.
+if you trust the download. Automation access to System Events supports Dock and
+menu bar controls. Accessibility supports background dimming and Reduce Motion;
+changing Reduce Motion opens System Settings. An ad-hoc update may require
+reconfirming existing permissions.

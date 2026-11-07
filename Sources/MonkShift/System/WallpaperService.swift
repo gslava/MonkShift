@@ -38,7 +38,7 @@ import MonkShiftCore
         }
     }
 
-    func apply() throws {
+    func apply() async throws {
         if !FileManager.default.fileExists(atPath: blackURL.path) {
             try FileManager.default.createDirectory(at: blackURL.deletingLastPathComponent(), withIntermediateDirectories: true)
             guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 8, pixelsHigh: 8,
@@ -46,7 +46,8 @@ import MonkShiftCore
                 colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0) else {
                 throw MonkError("Could not create a black wallpaper image.")
             }
-            for y in 0..<8 { for x in 0..<8 { bitmap.setColor(.black, atX: x, y: y) } }
+            guard let pixels = bitmap.bitmapData else { throw MonkError("Could not create black wallpaper pixels.") }
+            pixels.initialize(repeating: 0, count: bitmap.bytesPerRow * bitmap.pixelsHigh)
             guard let png = bitmap.representation(using: .png, properties: [:]) else { throw MonkError("Could not encode the wallpaper image.") }
             try png.write(to: blackURL, options: .atomic)
         }
@@ -55,10 +56,10 @@ import MonkShiftCore
                 .imageScaling: NSImageScaling.scaleAxesIndependently.rawValue, .allowClipping: true
             ])
         }
-        guard isBlack() else { throw MonkError("macOS did not apply the black wallpaper on every connected display.") }
+        try await Self.confirm({ self.isBlack() }, error: "macOS did not apply the black wallpaper on every connected display.")
     }
 
-    func restore(_ data: Data) throws {
+    func restore(_ data: Data) async throws {
         let states = try JSONDecoder().decode([DisplayState].self, from: data)
         var missing: [String] = []
         for state in states {
@@ -71,10 +72,21 @@ import MonkShiftCore
             let values = try NSKeyedUnarchiver.unarchivedObject(ofClasses: classes, from: state.options) as? [String: Any] ?? [:]
             let options = values.reduce(into: [NSWorkspace.DesktopImageOptionKey: Any]()) { $0[.init(rawValue: $1.key)] = $1.value }
             try NSWorkspace.shared.setDesktopImageURL(state.url, for: screen, options: options)
-            guard NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL == state.url.standardizedFileURL else {
-                throw MonkError("macOS did not restore the wallpaper on \(screen.localizedName).")
-            }
+            try await Self.confirm({
+                NSWorkspace.shared.desktopImageURL(for: screen)?.standardizedFileURL == state.url.standardizedFileURL
+            }, error: "macOS did not restore the wallpaper on \(screen.localizedName).")
         }
         if !missing.isEmpty { throw MonkError("Reconnect \(missing.count) saved display(s), then retry wallpaper restoration.") }
+    }
+
+    /// WallpaperAgent publishes the new URL after setDesktopImageURL returns.
+    /// Retry only while confirming a requested change, never while idle.
+    static func confirm(_ matches: () -> Bool, error: String,
+        wait: () async throws -> Void = { try await Task.sleep(for: .milliseconds(100)) }) async throws {
+        for attempt in 0...20 {
+            if matches() { return }
+            if attempt < 20 { try await wait() }
+        }
+        throw MonkError(error)
     }
 }

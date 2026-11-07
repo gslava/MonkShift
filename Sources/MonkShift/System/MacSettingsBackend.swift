@@ -17,8 +17,10 @@ extension ObservedSettingsBackend {
     private let preferences = PreferencesWorker()
     private let events = SystemEventsClient()
     private let dimming: BackgroundDimmingService
+    private let accessibility: AccessibilityPermissionManager
 
     init(directory: URL, accessibility: AccessibilityPermissionManager, defaults: UserDefaults = .standard) {
+        self.accessibility = accessibility
         wallpaper = WallpaperService(directory: directory)
         let preferences = self.preferences
         dimming = BackgroundDimmingService(
@@ -41,6 +43,13 @@ extension ObservedSettingsBackend {
         case .dimBackground: return await dimming.read()
         case .hideDock: return FeatureState(enabled: try await events.read(.hideDock))
         case .hideMenuBar: return FeatureState(enabled: try await events.read(.hideMenuBar))
+        case .reduceMotion:
+            var state = try await preferences.read(feature)
+            state.available = accessibility.refresh()
+            if !state.available {
+                state.detail = "Existing Accessibility access is unavailable. Reduce Motion can be read, but MonkShift cannot operate its System Settings switch."
+            }
+            return state
         case .blackWallpaper:
             return FeatureState(enabled: wallpaper.isBlack(), detail: "Connected displays in the current desktop Space.")
         default: return try await preferences.read(feature)
@@ -65,7 +74,7 @@ extension ObservedSettingsBackend {
         case .dimBackground: try await dimming.set(enabled: true, intensity: intensity)
         case .hideDock: try await events.write(.hideDock, enabled: true)
         case .hideMenuBar: try await events.write(.hideMenuBar, enabled: true)
-        case .blackWallpaper: try wallpaper.apply()
+        case .blackWallpaper: try await wallpaper.apply()
         default: try await preferences.apply(feature, intensity: intensity)
         }
         guard try await read(feature).enabled == true else {
@@ -92,7 +101,7 @@ extension ObservedSettingsBackend {
             let enabled = try JSONDecoder().decode(Bool.self, from: data)
             try await events.write(feature == .hideDock ? .hideDock : .hideMenuBar, enabled: enabled)
             guard try await read(feature).enabled == enabled else { throw MonkError("macOS did not restore \(feature.title).") }
-        case .blackWallpaper: try wallpaper.restore(data)
+        case .blackWallpaper: try await wallpaper.restore(data)
         default:
             try await preferences.restore(feature, from: data)
             // An unknown restored mode is also unsafe for dimming while Stage Manager is on.

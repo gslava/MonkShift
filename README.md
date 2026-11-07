@@ -64,9 +64,12 @@ Install in `/Applications` before granting permissions:
   Events**. If denied, enable it under System Settings → Privacy & Security →
   Automation → MonkShift, then click **Check Again**. System controls and global
   shortcut actions require this permission.
-- **Accessibility:** requested at startup to identify the active window for
-  background dimming. Other controls remain usable if denied. After granting it
-  under Privacy & Security → Accessibility, press **Refresh**.
+- **Accessibility:** used for background dimming and to operate the Reduce Motion
+  switch in System Settings. Reduce Motion uses the same existing access; changing
+  it opens System Settings. Other controls remain usable if access is unavailable.
+  Press **Refresh** after changing access in Privacy & Security → Accessibility.
+
+Full Disk Access is not required.
 
 Screen Recording and Input Monitoring are not requested; window titles,
 screenshots and keystrokes are not read. An ad-hoc signed update may require

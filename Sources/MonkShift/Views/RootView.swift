@@ -40,7 +40,7 @@ struct PermissionView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Allow control of System Events").font(.headline)
                 Text("MonkShift needs Automation permission to read and change your Dock and menu bar settings. macOS will ask you to allow access to System Events.")
-                Text("Accessibility is requested at startup for background dimming. You can use the other controls without it.")
+                Text("Accessibility is used for background dimming and the Reduce Motion switch. Other controls work without it.")
                 Text("No accounts, analytics, network requests, screen recording, or keyboard monitoring. Your saved settings stay on this Mac.")
                     .foregroundStyle(.secondary)
             }

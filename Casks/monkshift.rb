@@ -1,6 +1,6 @@
 cask "monkshift" do
-  version "0.1.7"
-  sha256 "85239c323c855ca26fb5235868e6316aeaaacec98f4acc7e4a8fbb1445b00626"
+  version "0.1.8"
+  sha256 "ec94d46045e44c6ce4c3540dc1f0bcd964eafcd02d81c8c746401bf5f90b1c4e"
 
   url "https://github.com/gslava/MonkShift/releases/download/v#{version}/MonkShift-#{version}-universal.zip"
   name "MonkShift"

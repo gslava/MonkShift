@@ -586,6 +586,106 @@ private final class FocusAccessibilityFixture: DimmingAccessibilityReading, @unc
         try await f.service.set(enabled: false)
     }
 
+    static func testUnresolvedFocusRetriesAreBounded() async throws {
+        var policy = DimmingRetryPolicy()
+        let delays = (0..<4).map { _ in policy.next(pid: 7, satisfied: false) }
+        try check(delays == DimmingRetryPolicy.delays.map { Optional($0) } + [nil],
+            "Unresolved focus was not retried with the bounded 0.1/0.3/0.8 s schedule")
+        try check(policy.next(pid: 8, satisfied: false) == DimmingRetryPolicy.delays[0],
+            "A different app inherited another app's spent retry budget")
+        try check(policy.next(pid: 8, satisfied: true) == nil && policy.attempt == 0 && policy.pid == nil,
+            "Confirmed focus kept retrying or kept its retry history")
+        _ = policy.next(pid: 8, satisfied: false)
+        policy.reset()
+        try check(policy.next(pid: 8, satisfied: false) == DimmingRetryPolicy.delays[0],
+            "A new focus event did not restore the retry budget")
+    }
+
+    static func testReadRefreshesUnknownFocus() async throws {
+        let f = DimmingFixture()
+        try await f.service.set(enabled: true)
+        await f.focus(f.target)
+        try check(f.tracker.refreshes == 0, "A known window triggered extra AX reads on a settings refresh")
+        await f.focus(nil)
+        try check(f.tracker.refreshes == 1 && f.renderer.target == nil,
+            "A settings refresh (wake/unlock) did not ask the tracker to resolve unknown focus")
+        f.tracker.onMenuTrackingChanged?(true)
+        let duringMenu = f.tracker.refreshes
+        _ = await f.service.read()
+        try check(f.tracker.refreshes == duringMenu, "An open menu triggered a focus read from a settings refresh")
+        try await f.service.set(enabled: false)
+        let disabled = f.tracker.refreshes
+        _ = await f.service.read()
+        try check(f.tracker.refreshes == disabled, "Disabled dimming still resolved focus")
+    }
+
+    static func testOrderingToleratesUnavailableDisplay() async throws {
+        var waits = 0
+        let partial = try await DimmingOrderValidation.validate(targetID: 42, overlayIDs: [43, 44], read: {
+            [42, 43]
+        }, wait: { waits += 1 })
+        try check(partial == DimmingOrderResult(missing: [44], misordered: []) && waits == 3,
+            "A display that cannot show its panel disabled dimming elsewhere, or was accepted without waiting")
+        let misordered = try await DimmingOrderValidation.validate(targetID: 42, overlayIDs: [43, 44], read: {
+            [44, 42, 43]
+        }, wait: {})
+        try check(misordered.misordered == [44] && misordered.missing.isEmpty,
+            "A panel in front of the active window was not reported for removal")
+        for ids: [CGWindowID] in [[42], [43, 44, 42]] {
+            var message: String?
+            do {
+                try await DimmingOrderValidation.validate(targetID: 42, overlayIDs: [43, 44], read: { ids }, wait: {})
+            } catch { message = error.localizedDescription }
+            try check(message?.contains("behind the active window") == true,
+                "Ordering without any correctly placed panel was accepted")
+        }
+        var vanished: String?
+        var reads = 0
+        do {
+            try await DimmingOrderValidation.validate(targetID: 42, overlayIDs: [43, 44], read: {
+                reads += 1
+                return reads < 3 ? [42, 43] : [43]
+            }, wait: {})
+        } catch { vanished = error.localizedDescription }
+        try check(vanished != nil, "An earlier reading was accepted after the active window disappeared")
+    }
+
+    static func testStaleAccessibilityMenusExpire() async throws {
+        var menus = DimmingMenuState()
+        let opened = ContinuousClock.now
+        menus.openExternal(42, at: opened)
+        try check(!menus.expireExternal(popupVisible: false, now: opened + .milliseconds(500)) && menus.active,
+            "A menu still opening was expired before WindowServer published it")
+        try check(!menus.expireExternal(popupVisible: true, now: opened + .seconds(5)) && menus.active,
+            "A visible long-running menu was expired")
+        try check(menus.expireExternal(popupVisible: false, now: opened + .seconds(2)) && !menus.active,
+            "A menu without a close notification or popup window stayed open forever")
+        menus.openExternal(42, at: opened)
+        menus.openExternal(43, at: opened)
+        menus.closeExternal(42)
+        try check(menus.active && menus.accessibilityOpenedAt != nil, "Closing a submenu ended its parent menu")
+        menus.closeExternal(43)
+        try check(!menus.active && menus.accessibilityOpenedAt == nil, "Closed menus kept their timestamp")
+        menus.nativeMenus.insert(ObjectIdentifier(NSMenu()))
+        _ = menus.expireExternal(popupVisible: false, now: opened + .seconds(5))
+        try check(menus.active, "AX menu expiry discarded MonkShift's own native menu tracking")
+    }
+
+    static func testPersistentPopupWindowsAreNotMenus() async throws {
+        let popup = WindowMetadata(id: 7, pid: 123, layer: DimmingMenuDetection.popupLevel,
+            bounds: CGRect(x: 0, y: 0, width: 10, height: 10))
+        let document = WindowMetadata(id: 8, pid: 123, layer: 0, bounds: CGRect(x: 20, y: 30, width: 300, height: 400))
+        try check(DimmingMenuDetection.persistentPopups(pid: 123, windows: [popup, document]) == [7] &&
+            DimmingMenuDetection.persistentPopups(pid: 456, windows: [popup]).isEmpty,
+            "Persistent popup capture included normal or foreign windows")
+        let reader = FocusReader(accessibility: FocusAccessibilityFixture(geometryAvailable: false), windows: { [popup] })
+        let fresh = await reader.read(pid: 123, transientApplication: false)
+        try check(fresh.target == nil && fresh.menuActive, "A newly shown popup-level window was not treated as a menu")
+        let known = await reader.read(pid: 123, transientApplication: false, ignoredPopups: [7])
+        try check(known.target == nil && !known.menuActive,
+            "A popup-level helper present with the confirmed window kept inferring an open menu")
+    }
+
     static func testMetadataMatching() async throws {
         let rect = CGRect(x: -1000, y: 80, width: 800, height: 600)
         let window = WindowMetadata(id: 42, pid: 123, layer: 0, bounds: rect)

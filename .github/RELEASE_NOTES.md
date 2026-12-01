@@ -1,22 +1,32 @@
-## Fixes since v0.1.7
+## Fixes since v0.1.8
 
-**Version 0.1.8 · Build 9**
+**Version 0.1.9 · Build 10**
 
-- Reduce Motion now operates the actual System Settings switch using MonkShift's
-  existing Accessibility access. Full Disk Access is not required. The switch
-  and native system state must agree before a change is confirmed.
-- Applying and restoring black wallpaper now waits for macOS to publish the
-  requested wallpaper, avoiding false failures caused by delayed updates.
-- Added regression checks for control matching, denied/revoked access, delayed
-  confirmation, cancellation and restoration after restart.
+Background dimming could stop working until it was turned off and on again.
+
+- If the active window can't be identified (slow app responses, window
+  animations, apps that just launched), MonkShift now tries again after 0.1, 0.3
+  and 0.8 seconds instead of staying paused until the next focus change.
+- Apps that are not ready for Accessibility observers yet are retried, and
+  dimming follows newly launched apps once they finish launching.
+- A display that cannot show its dimming layer no longer turns dimming off on
+  the other displays. The layer can now also appear over apps in full-screen
+  Spaces on other displays.
+- Menus closed without a notification (for example by switching apps) no
+  longer leave dimming attached to an old window.
+- Dimming now checks the active window again after wake, unlock and returning
+  to your login session.
+- Added diagnostic logging for dimming (`log stream --level info --predicate
+  'subsystem == "app.monkshift.MonkShift" AND category == "Dimming"'`).
 
 ## Verification
 
-182 automated checks passed on macOS 15.8.2 (Apple Silicon). Light/dark fixture
-previews were inspected. Tests use fake settings and do not request permissions
-or change macOS settings. Nine controls passed separate live state checks with
-baseline restoration. The new Reduce Motion UI path with granted Accessibility
-and live background dimming remain unverified; see `docs/SETTINGS_AUDIT.md`.
+29 automated dimming checks passed on macOS 15.8.3 (Apple Silicon), including new
+checks for bounded retries, partial multi-display ordering, stale menu state and
+focus re-resolution. They use fakes and do not request permissions or change
+macOS settings. The full `scripts/check.sh` suite and live background dimming
+behavior (app launch, full-screen Spaces, wake/unlock, menus) have not been
+verified for this build yet.
 
 ## Installation
 

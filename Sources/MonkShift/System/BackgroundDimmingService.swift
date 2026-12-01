@@ -1,5 +1,9 @@
 import AppKit
 import MonkShiftCore
+import os
+
+/// Diagnostics only: `log stream --level info --predicate 'subsystem == "app.monkshift.MonkShift" AND category == "Dimming"'`.
+let dimmingLog = Logger(subsystem: "app.monkshift.MonkShift", category: "Dimming")
 
 struct DimmingTarget: Equatable, Sendable {
     let windowID: CGWindowID
@@ -86,6 +90,10 @@ extension DimmingRendering {
 
     func read() async -> FeatureState {
         await update()
+        // Settings refreshes follow wake, unlock and Space events. When no window
+        // is known, ask the tracker to resolve focus again instead of only
+        // redrawing the cached empty result; a known window needs no AX reads.
+        if tracking, state.enabled, target == nil, transitionID == nil, !menuTracking { tracker.refresh() }
         let allowed = trusted()
         return FeatureState(enabled: allowed ? state.enabled : false,
             detail: allowed ? detail : "Allow Accessibility to identify the active window. Other controls remain available.",
@@ -164,7 +172,7 @@ extension DimmingRendering {
         let currentRevision = revision
         guard state.enabled, trusted() else {
             shutdown()
-            detail = nil
+            setDetail(nil)
             return
         }
         do {
@@ -175,48 +183,72 @@ extension DimmingRendering {
             if conflict {
                 cancelFocusTransition()
                 renderer.hide()
-                detail = "Paused while “Show windows one at a time” is enabled."
+                setDetail("Paused while “Show windows one at a time” is enabled.")
             } else if state.intensity == 0 {
                 cancelFocusTransition()
                 renderer.hide()
-                detail = "Intensity is 0%; increase it to dim the background."
+                setDetail("Intensity is 0%; increase it to dim the background.")
             } else if transitionID != nil {
-                detail = "Switching to the active window."
+                setDetail("Switching to the active window.")
             } else if let target {
                 try await renderer.show(below: target, intensity: state.intensity)
                 guard currentRevision == revision else { return }
-                detail = menuTracking ? "Keeps the background dimmed while the menu is open." :
-                    "Dims behind the active window. Stops when MonkShift quits."
+                setDetail(menuTracking ? "Keeps the background dimmed while the menu is open." :
+                    "Dims behind the active window. Stops when MonkShift quits.")
             } else {
                 renderer.hide()
-                detail = "Paused until an active window can be identified."
+                setDetail("Paused until an active window can be identified.")
             }
         } catch {
             guard currentRevision == revision else { return }
             renderer.hide()
-            detail = "Dimming paused: \(error.localizedDescription)"
+            setDetail("Dimming paused: \(error.localizedDescription)")
         }
     }
+
+    private func setDetail(_ value: String?) {
+        guard detail != value else { return }
+        detail = value
+        dimmingLog.info("State: \(value ?? "off", privacy: .public) target=\(self.target.map { String($0.windowID) } ?? "none", privacy: .public)")
+    }
+}
+
+/// Per-display outcome of an accepted ordering check.
+struct DimmingOrderResult: Equatable, Sendable {
+    /// Panels macOS did not put on screen, such as a display showing a Space
+    /// the panel cannot join. They cannot cover the active window.
+    var missing: [CGWindowID] = []
+    /// Panels on screen but in front of the active window. They must be removed.
+    var misordered: [CGWindowID] = []
 }
 
 /// AppKit commits window ordering at a run-loop boundary. An immediate
 /// on-screen list can omit a newly ordered window even when ordering succeeds.
 enum DimmingOrderValidation {
+    @discardableResult
     @MainActor static func validate(targetID: CGWindowID, overlayIDs: [CGWindowID],
         read: () -> [CGWindowID], wait: () async throws -> Void = {
             try await Task.sleep(for: .milliseconds(40))
-        }) async throws {
+        }) async throws -> DimmingOrderResult {
         var sawTarget = false
+        var last: DimmingOrderResult?
         for _ in 0..<3 {
             try await wait()
             try Task.checkCancellation()
             let ids = read()
-            guard let targetIndex = ids.firstIndex(of: targetID) else { continue }
+            guard let targetIndex = ids.firstIndex(of: targetID) else { last = nil; continue }
             sawTarget = true
-            if !overlayIDs.isEmpty && overlayIDs.allSatisfy({ id in
-                ids.firstIndex(of: id).map { $0 > targetIndex } ?? false
-            }) { return }
+            var result = DimmingOrderResult()
+            for id in overlayIDs {
+                guard let index = ids.firstIndex(of: id) else { result.missing.append(id); continue }
+                if index < targetIndex { result.misordered.append(id) }
+            }
+            if !overlayIDs.isEmpty && result == DimmingOrderResult() { return result }
+            last = result
         }
+        // One display that cannot show its panel must not disable dimming on
+        // the others. Accept when at least one panel is correctly behind.
+        if let last, last.missing.count + last.misordered.count < overlayIDs.count { return last }
         throw MonkError(sawTarget ? "macOS did not place the dimming layer behind the active window." :
             "The active window is no longer visible.")
     }
@@ -228,13 +260,14 @@ enum DimmingOrderValidation {
     private var lastTarget: DimmingTarget?
     private var lastIntensity: Double?
     private var revision = 0
-    private var validation: Task<Void, Error>?
+    private var validation: Task<DimmingOrderResult, Error>?
 
     func show(below target: DimmingTarget, intensity: Double) async throws {
         let screens = NSScreen.screens
         let screenIDs = Set(screens.compactMap { ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value })
         for id in Array(windows.keys) where !screenIDs.contains(id) { windows.removeValue(forKey: id)?.close() }
         var changed = lastTarget != target || lastIntensity != intensity
+        var panels: [DimmingPanel] = []
         for screen in screens {
             guard let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value else { continue }
             let panel: DimmingPanel
@@ -250,19 +283,26 @@ enum DimmingOrderValidation {
                 panel.hidesOnDeactivate = false
                 panel.isReleasedWhenClosed = false
                 panel.animationBehavior = .none
-                panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .canJoinAllApplications]
+                // Full-screen Spaces accept the panel too, so a display showing
+                // another app full screen is dimmed instead of rejecting ordering.
+                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle,
+                    .canJoinAllApplications]
                 panel.level = .normal
                 windows[id] = panel
                 changed = true
             }
             if panel.frame != screen.frame { panel.setFrame(screen.frame, display: false); changed = true }
             if panel.alphaValue != intensity { panel.alphaValue = intensity }
-            if changed || !panel.isVisible { panel.order(.below, relativeTo: Int(target.windowID)) }
+            // A panel removed after a failed per-display check is reordered
+            // and validated again, never shown unverified.
+            if !panel.isVisible { changed = true }
+            panels.append(panel)
         }
         if !changed {
-            if let validation { try await validation.value }
+            if let validation { _ = try await validation.value }
             return
         }
+        for panel in panels { panel.order(.below, relativeTo: Int(target.windowID)) }
         revision += 1
         let currentRevision = revision
         validation?.cancel()
@@ -277,11 +317,22 @@ enum DimmingOrderValidation {
         }
         validation = task
         do {
-            try await task.value
-            if currentRevision == revision { validation = nil }
+            let result = try await task.value
+            guard currentRevision == revision else { return }
+            validation = nil
+            if result != DimmingOrderResult() {
+                dimmingLog.notice("Partial ordering below \(target.windowID): missing=\(result.missing, privacy: .public) misordered=\(result.misordered, privacy: .public)")
+            }
+            // Only the panels in front of the active window are removed.
+            for panel in panels where result.misordered.contains(CGWindowID(panel.windowNumber)) { panel.orderOut(nil) }
         } catch {
             // A result for an old target must never hide a newer target's layer.
-            if currentRevision == revision { hide() }
+            if currentRevision == revision {
+                if !(error is CancellationError) {
+                    dimmingLog.error("Ordering below \(target.windowID) failed: \(error.localizedDescription, privacy: .public)")
+                }
+                hide()
+            }
             throw error
         }
     }

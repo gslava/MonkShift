@@ -54,12 +54,53 @@ struct DimmingFocusRetention {
 }
 
 struct DimmingMenuState {
+    /// Menus that are still opening may not be on screen yet.
+    static let externalGrace: Duration = .seconds(1)
     var nativeMenus: Set<ObjectIdentifier> = []
     var accessibilityMenus: Set<CFHashCode> = []
+    var accessibilityOpenedAt: ContinuousClock.Instant?
     var inferredMenu = false
     var active: Bool { !nativeMenus.isEmpty || !accessibilityMenus.isEmpty || inferredMenu }
-    mutating func clearExternal() { accessibilityMenus.removeAll(); inferredMenu = false }
+    mutating func openExternal(_ id: CFHashCode, at now: ContinuousClock.Instant) {
+        accessibilityMenus.insert(id)
+        accessibilityOpenedAt = now
+    }
+    mutating func closeExternal(_ id: CFHashCode) {
+        accessibilityMenus.remove(id)
+        if accessibilityMenus.isEmpty { accessibilityOpenedAt = nil }
+    }
+    /// AX menu-closed notifications can be missing or name a different element.
+    /// Once the grace period has passed, an observed app without any on-screen
+    /// popup-menu window has no open menu. Returns whether stale state was removed.
+    mutating func expireExternal(popupVisible: Bool, now: ContinuousClock.Instant) -> Bool {
+        guard !accessibilityMenus.isEmpty, !popupVisible,
+            accessibilityOpenedAt.map({ now - $0 >= Self.externalGrace }) ?? true else { return false }
+        accessibilityMenus.removeAll()
+        accessibilityOpenedAt = nil
+        return true
+    }
+    mutating func clearExternal() { accessibilityMenus.removeAll(); accessibilityOpenedAt = nil; inferredMenu = false }
     mutating func clear() { nativeMenus.removeAll(); clearExternal() }
+}
+
+/// Bounded follow-up reads after focus could not be confirmed. AX replies,
+/// observer registration and WindowServer publication can lag behind app
+/// activation. Three delayed reads per event are not polling.
+struct DimmingRetryPolicy {
+    static let delays: [Duration] = [.milliseconds(100), .milliseconds(300), .milliseconds(800)]
+    private(set) var pid: pid_t?
+    private(set) var attempt = 0
+
+    mutating func reset() { pid = nil; attempt = 0 }
+
+    /// The delay before the next read, or nil when focus is confirmed or the budget is spent.
+    mutating func next(pid: pid_t, satisfied: Bool) -> Duration? {
+        guard !satisfied else { reset(); return nil }
+        if self.pid != pid { self.pid = pid; attempt = 0 }
+        guard attempt < Self.delays.count else { return nil }
+        defer { attempt += 1 }
+        return Self.delays[attempt]
+    }
 }
 
 /// Keeps confirmed window history separate from a transient AX reading.
@@ -80,6 +121,14 @@ struct DimmingFocusState {
 }
 
 enum DimmingMenuDetection {
+    static let popupLevel = Int(CGWindowLevelForKey(.popUpMenuWindow))
+
+    /// Popup-level windows already on screen while a window was confirmed are
+    /// persistent helpers (some Chromium, Electron and Java apps keep them), not menus.
+    static func persistentPopups(pid: pid_t, windows: [WindowMetadata]) -> Set<CGWindowID> {
+        Set(windows.filter { $0.pid == pid && $0.layer == popupLevel }.map(\.id))
+    }
+
     static func isMenu(role: String?, transientApplication: Bool, layers: [Int]) -> Bool {
         if let role, [kAXMenuRole, kAXMenuBarRole, kAXMenuBarItemRole, kAXMenuItemRole, kAXPopoverRole].contains(role) { return true }
         if layers.contains(Int(CGWindowLevelForKey(.popUpMenuWindow))) { return true }
@@ -131,12 +180,16 @@ actor FocusReader {
         self.windows = windows ?? { Self.systemWindowList() }
     }
 
-    func read(pid: pid_t, transientApplication: Bool) -> FocusReading {
+    func read(pid: pid_t, transientApplication: Bool, ignoredPopups: Set<CGWindowID> = []) -> FocusReading {
         guard accessibility.isTrusted() else { return FocusReading(target: nil, element: nil) }
         let app = accessibility.application(pid: pid)
         accessibility.prepare(app)
+        let missingFocus = { (window: AXUIElement?, windows: [WindowMetadata]?) in
+            self.missingFocus(app: app, pid: pid, window: window, transientApplication: transientApplication,
+                windows: windows, ignoredPopups: ignoredPopups)
+        }
         guard let raw = accessibility.value(kAXFocusedWindowAttribute, of: app), CFGetTypeID(raw) == AXUIElementGetTypeID() else {
-            return missingFocus(app: app, pid: pid, window: nil, transientApplication: transientApplication)
+            return missingFocus(nil, nil)
         }
         let window = raw as! AXUIElement
         accessibility.prepare(window)
@@ -149,20 +202,20 @@ actor FocusReader {
         guard let position = accessibility.value(kAXPositionAttribute, of: window),
               let size = accessibility.value(kAXSizeAttribute, of: window),
               CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else {
-            return missingFocus(app: app, pid: pid, window: window, transientApplication: transientApplication)
+            return missingFocus(window, nil)
         }
         var point = CGPoint.zero, dimensions = CGSize.zero
         guard AXValueGetValue(position as! AXValue, .cgPoint, &point),
               AXValueGetValue(size as! AXValue, .cgSize, &dimensions),
               dimensions.width > 1, dimensions.height > 1 else {
-            return missingFocus(app: app, pid: pid, window: window, transientApplication: transientApplication)
+            return missingFocus(window, nil)
         }
         let windows = windowList()
         let bounds = CGRect(origin: point, size: dimensions)
         if let target = WindowMetadata.focused(pid: pid, bounds: bounds, windows: windows) {
             return FocusReading(target: target, element: window)
         }
-        var missing = missingFocus(app: app, pid: pid, window: window, transientApplication: transientApplication, windows: windows)
+        var missing = missingFocus(window, windows)
         // System menus/popovers can expose AXWindow at status/popup levels,
         // without AXMenu roles or menu notifications. Keep the document anchor;
         // ambiguous normal-level windows still fail closed.
@@ -197,7 +250,7 @@ actor FocusReader {
     }
 
     private func missingFocus(app: AXUIElement, pid: pid_t, window: AXUIElement?,
-        transientApplication: Bool, windows: [WindowMetadata]? = nil) -> FocusReading {
+        transientApplication: Bool, windows: [WindowMetadata]?, ignoredPopups: Set<CGWindowID>) -> FocusReading {
         var role: CFTypeRef?
         if let focused = accessibility.value(kAXFocusedUIElementAttribute, of: app), CFGetTypeID(focused) == AXUIElementGetTypeID() {
             let element = focused as! AXUIElement
@@ -206,7 +259,8 @@ actor FocusReader {
         }
         let windows = windows ?? windowList()
         return FocusReading(target: nil, element: window, menuActive: DimmingMenuDetection.isMenu(role: role as? String,
-            transientApplication: transientApplication, layers: windows.filter { $0.pid == pid }.map(\.layer)))
+            transientApplication: transientApplication,
+            layers: windows.filter { $0.pid == pid && !ignoredPopups.contains($0.id) }.map(\.layer)))
     }
 }
 
@@ -219,7 +273,11 @@ actor FocusReader {
     private let reader = FocusReader()
     private var workspaceObservers: [NSObjectProtocol] = []
     private var screenObserver: NSObjectProtocol?
+    private var unlockObserver: NSObjectProtocol?
     private var nativeMenuObservers: [NSObjectProtocol] = []
+    private var retryPolicy = DimmingRetryPolicy()
+    private var retry: Task<Void, Never>?
+    private var persistentPopups: (pid: pid_t, ids: Set<CGWindowID>)?
     private var focus = DimmingFocusState()
     private var reportedMenuTracking = false
     private var axObserver: AXObserver?
@@ -256,12 +314,44 @@ actor FocusReader {
             })
         }
         let center = NSWorkspace.shared.notificationCenter
-        for name in [NSWorkspace.didActivateApplicationNotification, NSWorkspace.didHideApplicationNotification,
-            NSWorkspace.didUnhideApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil, queue: .main) { [weak self] notification in
+                let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                Task { @MainActor in
+                    guard let self else { return }
+                    // Activating another app closes the observed app's menus,
+                    // even when its AX menu-closed notification never arrives.
+                    if let pid, pid != self.observedPID, !self.focus.menus.accessibilityMenus.isEmpty {
+                        self.focus.menus.clearExternal()
+                        self.publishMenuTracking()
+                    }
+                    self.invalidateFocus()
+                }
+            })
+        // Wake, unlock and returning to this session do not change focus, but
+        // can leave the layer missing or out of order; validate the anchor again.
+        for name in [NSWorkspace.didHideApplicationNotification, NSWorkspace.didUnhideApplicationNotification,
+            NSWorkspace.didTerminateApplicationNotification, NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.invalidateFocus() }
             })
         }
+        // A newly launched app is often activated before it accepts AX
+        // observers. Read it again once launching finishes.
+        workspaceObservers.append(center.addObserver(forName: NSWorkspace.didLaunchApplicationNotification,
+            object: nil, queue: .main) { [weak self] notification in
+                let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
+                Task { @MainActor in
+                    guard let self, let pid, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+                    self.refresh()
+                }
+            })
+        // Not a documented API: if macOS stops posting it, the other triggers remain.
+        unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.invalidateFocus() }
+            }
         for name in [NSWorkspace.activeSpaceDidChangeNotification, NSWorkspace.didWakeNotification] {
             workspaceObservers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 Task { @MainActor in self?.invalidateFocus(clearImmediately: true) }
@@ -281,7 +371,36 @@ actor FocusReader {
         refresh()
     }
 
+    /// A new event restores the full retry budget.
     func refresh() {
+        retryPolicy.reset()
+        cancelRetry()
+        requestRead()
+    }
+
+    private func cancelRetry() {
+        retry?.cancel()
+        retry = nil
+    }
+
+    private func scheduleRetry(pid: pid_t, satisfied: Bool) {
+        cancelRetry()
+        guard let delay = retryPolicy.next(pid: pid, satisfied: satisfied) else {
+            if !satisfied { dimmingLog.notice("Focus for pid \(pid) still unresolved after \(DimmingRetryPolicy.delays.count) retries") }
+            return
+        }
+        retry = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: delay) } catch { return }
+            guard let self, self.running, !Task.isCancelled else { return }
+            self.retry = nil
+            // Only the app whose read failed is retried; activation is its own event.
+            guard NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+            dimmingLog.info("Retrying focus for pid \(pid) (attempt \(self.retryPolicy.attempt))")
+            self.requestRead()
+        }
+    }
+
+    private func requestRead() {
         guard running else { return }
         needsRefresh = true
         guard pending == nil else { return }
@@ -306,6 +425,12 @@ actor FocusReader {
                     needsRefresh = true
                     continue
                 }
+                if let observed = observedPID, focus.menus.expireExternal(popupVisible: windows.contains {
+                    $0.pid == observed && $0.layer == DimmingMenuDetection.popupLevel
+                }, now: .now) {
+                    dimmingLog.info("Cleared stale AX menu state for pid \(observed)")
+                    publishMenuTracking()
+                }
                 if let anchor = focus.anchor,
                     anchor.visibleTarget(frontmostPID: anchor.pid, transientApplication: false, windows: windows) == nil {
                     clearAnchor()
@@ -318,7 +443,8 @@ actor FocusReader {
                     let observing = attach(to: pid)
                     if observing, retained != nil { observe(window: anchorWindow) }
                 }
-                let result = await reader.read(pid: pid, transientApplication: transient)
+                let ignored = persistentPopups?.pid == pid ? persistentPopups?.ids ?? [] : []
+                let result = await reader.read(pid: pid, transientApplication: transient, ignoredPopups: ignored)
                 guard running, !Task.isCancelled else { break }
                 guard revision == generation, NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else {
                     needsRefresh = true
@@ -331,10 +457,18 @@ actor FocusReader {
                 // Keep the existing window observer when an accessory app/menu
                 // takes focus, so closing/minimizing that anchor still clears it.
                 let focused = observedPID == pid && observesFocus ? result.target : nil
+                if focused != nil {
+                    persistentPopups = (pid, DimmingMenuDetection.persistentPopups(pid: pid, windows: windows))
+                }
                 let resolved = focus.completeReading(pid: pid, focused: focused, retained: retained,
                     canRetainWindow: result.canRetainWindow, inferredMenu: result.menuActive)
                 publishMenuTracking()
+                dimmingLog.info("Focus pid=\(pid) \(app.bundleIdentifier ?? "?", privacy: .public): read=\(result.target.map { String($0.windowID) } ?? "none", privacy: .public) focused=\(focused.map { String($0.windowID) } ?? "none", privacy: .public) retained=\(retained.map { String($0.windowID) } ?? "none", privacy: .public) resolved=\(resolved.map { String($0.windowID) } ?? "none", privacy: .public) observing=\(self.observesFocus && self.observedPID == pid) menu=\(self.focus.menus.active)")
                 onChange?(resolved)
+                // An open menu ends with its own refresh; an accessory popup
+                // intentionally keeps the previous window. Anything else
+                // without a confirmed window is read again shortly.
+                scheduleRetry(pid: pid, satisfied: focused != nil || focus.menus.active || (transient && resolved != nil))
             }
             if pendingID == id { pending = nil; pendingID = nil }
         }
@@ -348,10 +482,15 @@ actor FocusReader {
         pending?.cancel()
         pending = nil
         pendingID = nil
+        cancelRetry()
+        retryPolicy.reset()
+        persistentPopups = nil
         for observer in workspaceObservers { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         workspaceObservers.removeAll()
         if let screenObserver { NotificationCenter.default.removeObserver(screenObserver) }
         screenObserver = nil
+        if let unlockObserver { DistributedNotificationCenter.default().removeObserver(unlockObserver) }
+        unlockObserver = nil
         for observer in nativeMenuObservers { NotificationCenter.default.removeObserver(observer) }
         nativeMenuObservers.removeAll()
         focus.menus.clear()
@@ -377,11 +516,11 @@ actor FocusReader {
             return
         }
         if notification == kAXMenuOpenedNotification {
-            focus.menus.accessibilityMenus.insert(CFHash(element))
+            focus.menus.openExternal(CFHash(element), at: .now)
             publishMenuTracking()
             refresh()
         } else if notification == kAXMenuClosedNotification {
-            focus.menus.accessibilityMenus.remove(CFHash(element))
+            focus.menus.closeExternal(CFHash(element))
             focus.menus.inferredMenu = false
             publishMenuTracking()
             refresh()
@@ -399,9 +538,29 @@ actor FocusReader {
         publishMenuTracking()
     }
 
+    /// Registers focus notifications; returns whether at least one is active.
+    private func addFocusNotifications(_ observer: AXObserver, app: AXUIElement, pid: pid_t) -> Bool {
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        let results = [kAXFocusedWindowChangedNotification, kAXFocusedUIElementChangedNotification].map {
+            AXObserverAddNotification(observer, app, $0 as CFString, context)
+        }
+        let registered = results.contains { $0 == .success || $0 == .notificationAlreadyRegistered }
+        if !registered {
+            dimmingLog.notice("AX focus notifications unavailable for pid \(pid): \(results.map(\.rawValue), privacy: .public)")
+        }
+        return registered
+    }
+
     private func attach(to pid: pid_t) -> Bool {
         guard AXIsProcessTrusted() else { return false }
-        if observedPID == pid { return observesFocus }
+        if observedPID == pid {
+            // A menu-only observer kept for this app is retried instead of
+            // permanently refusing its windows (apps reject AX while launching).
+            if !observesFocus, let observer = axObserver, let app = axApplication {
+                observesFocus = addFocusNotifications(observer, app: app, pid: pid)
+            }
+            return observesFocus
+        }
         detach()
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.2)
@@ -415,20 +574,23 @@ actor FocusReader {
                 tracker.handle(notification: notification as String, element: element)
             }
         }
-        guard AXObserverCreate(pid, callback, &observer) == .success, let observer else { return false }
+        let created = AXObserverCreate(pid, callback, &observer)
+        guard created == .success, let observer else {
+            dimmingLog.notice("AXObserverCreate failed for pid \(pid): \(created.rawValue)")
+            return false
+        }
         axObserver = observer
         axApplication = app
         observedPID = pid
         let context = Unmanaged.passUnretained(self).toOpaque()
-        let focused = AXObserverAddNotification(observer, app, kAXFocusedWindowChangedNotification as CFString, context) == .success
-        let focusedElement = AXObserverAddNotification(observer, app, kAXFocusedUIElementChangedNotification as CFString, context) == .success
+        let focusRegistered = addFocusNotifications(observer, app: app, pid: pid)
         let menuOpened = AXObserverAddNotification(observer, app, kAXMenuOpenedNotification as CFString, context) == .success
         let menuClosed = AXObserverAddNotification(observer, app, kAXMenuClosedNotification as CFString, context) == .success
         let observesMenus = menuOpened && menuClosed
         if menuOpened && !menuClosed {
             AXObserverRemoveNotification(observer, app, kAXMenuOpenedNotification as CFString)
         }
-        observesFocus = focused || focusedElement
+        observesFocus = focusRegistered
         guard observesFocus || observesMenus else {
             detach()
             return false

@@ -53,8 +53,12 @@ private final class FocusAccessibilityFixture: DimmingAccessibilityReading, @unc
     var target: DimmingTarget?
     var intensity: Double?
     var fail = false
+    var unavailable = false
+    var attempts = 0
     var events: [String] = []
     func show(below target: DimmingTarget, intensity: Double) throws {
+        attempts += 1
+        if unavailable { throw DimmingTargetUnavailable() }
         if fail { throw MonkError("Ordering rejected") }
         self.target = target
         self.intensity = intensity
@@ -617,6 +621,39 @@ private final class FocusAccessibilityFixture: DimmingAccessibilityReading, @unc
         let disabled = f.tracker.refreshes
         _ = await f.service.read()
         try check(f.tracker.refreshes == disabled, "Disabled dimming still resolved focus")
+    }
+
+    static func testOffDesktopTargetIsNeverOrdered() async throws {
+        let base = DimmingOrderPreflight(targetOwner: 10, targetOnScreen: true, frontmostPID: 10, frontmostIsRegular: true)
+        try check(base.allowsOrdering, "The frontmost app's visible window was rejected")
+        var otherApp = base
+        otherApp.frontmostPID = 20
+        try check(!otherApp.allowsOrdering,
+            "The previous app's window was used after switching to an app on another desktop")
+        otherApp.frontmostIsRegular = false
+        try check(otherApp.allowsOrdering, "A menu bar app lost the window behind it")
+        var offScreen = base
+        offScreen.targetOnScreen = false
+        try check(!offScreen.allowsOrdering, "A window on another desktop was used for ordering")
+        try check(!DimmingOrderPreflight(targetOwner: nil, targetOnScreen: false, frontmostPID: 10,
+            frontmostIsRegular: true).allowsOrdering, "A closed window was used for ordering")
+
+        let f = DimmingFixture()
+        try await f.service.set(enabled: true)
+        await f.focus(f.target)
+        f.renderer.unavailable = true
+        let other = DimmingTarget(windowID: 77, bounds: f.target.bounds)
+        await f.focus(other)
+        try check(f.renderer.target == nil && f.service.detail?.contains("Paused until") == true,
+            "An unavailable window left the layer visible or reported an error")
+        let attempts = f.renderer.attempts
+        _ = await f.service.read()
+        _ = await f.service.read()
+        try check(f.renderer.attempts == attempts, "Settings refreshes kept reordering an unavailable window")
+        f.renderer.unavailable = false
+        await f.focus(f.target)
+        try check(f.renderer.target == f.target, "The next focused window did not resume dimming")
+        try await f.service.set(enabled: false)
     }
 
     static func testOrderingToleratesUnavailableDisplay() async throws {

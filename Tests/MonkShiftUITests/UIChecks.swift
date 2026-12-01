@@ -210,6 +210,7 @@ private func require(_ condition: Bool, _ message: String) throws {
             ("Dimming ordering tolerates a display that cannot show its panel", DimmingChecks.testOrderingToleratesUnavailableDisplay),
             ("Stale AX menu state expires without a close notification", DimmingChecks.testStaleAccessibilityMenusExpire),
             ("Persistent popup-level windows are not inferred as menus", DimmingChecks.testPersistentPopupWindowsAreNotMenus),
+            ("Dimming never orders below a window on another desktop", DimmingChecks.testOffDesktopTargetIsNeverOrdered),
             ("Focus selection survives restart and Monk Mode uses that choice", testFocusChoicePersistence),
             ("Rapid focus switching remains exclusive and restores both baselines", testRapidFocusSwitching),
             ("One-window menu control enters and exits Stage Manager", testOneWindowMenuStageLifecycle),

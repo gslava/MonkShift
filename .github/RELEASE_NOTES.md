@@ -1,32 +1,29 @@
-## Fixes since v0.1.8
+## Fixes since v0.1.9
 
-**Version 0.1.9 · Build 10**
+**Version 0.1.10 · Build 11**
 
-Background dimming could stop working until it was turned off and on again.
+Switching to an app on another desktop (for example with Command-Tab or the
+Dock) could bounce you back to the previous app while background dimming was on.
 
-- If the active window can't be identified (slow app responses, window
-  animations, apps that just launched), MonkShift now tries again after 0.1, 0.3
-  and 0.8 seconds instead of staying paused until the next focus change.
-- Apps that are not ready for Accessibility observers yet are retried, and
-  dimming follows newly launched apps once they finish launching.
-- A display that cannot show its dimming layer no longer turns dimming off on
-  the other displays. The layer can now also appear over apps in full-screen
-  Spaces on other displays.
-- Menus closed without a notification (for example by switching apps) no
-  longer leave dimming attached to an old window.
-- Dimming now checks the active window again after wake, unlock and returning
-  to your login session.
-- Added diagnostic logging for dimming (`log stream --level info --predicate
-  'subsystem == "app.monkshift.MonkShift" AND category == "Dimming"'`).
+- Dimming now places its layer only behind a window that is on the current
+  desktop and belongs to the active app. A window left behind on the previous
+  desktop is dropped instead of reused.
+- Settings refreshes no longer reorder the dimming layer when the active window
+  has not changed.
+- The dimming layer no longer joins full-screen Spaces. This reverts a v0.1.9
+  change; displays showing a full-screen app stay undimmed, as in v0.1.8.
+
+The v0.1.9 fixes for dimming that stopped until toggled (focus retries, stale
+menus, wake and unlock) are kept.
 
 ## Verification
 
-29 automated dimming checks passed on macOS 15.8.3 (Apple Silicon), including new
-checks for bounded retries, partial multi-display ordering, stale menu state and
-focus re-resolution. They use fakes and do not request permissions or change
-macOS settings. The full `scripts/check.sh` suite and live background dimming
-behavior (app launch, full-screen Spaces, wake/unlock, menus) have not been
-verified for this build yet.
+30 automated dimming checks passed on macOS 15.8.3 (Apple Silicon), including a
+new check that dimming never orders its layer below a window on another desktop
+or one owned by an inactive app. The full app target type-checks. These checks
+use fakes and do not request permissions or change macOS settings. The full
+`scripts/check.sh` suite and live switching between desktops have not been
+verified by the automated checks for this build.
 
 ## Installation
 

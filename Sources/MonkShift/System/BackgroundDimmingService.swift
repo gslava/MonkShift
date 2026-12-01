@@ -170,6 +170,7 @@ extension DimmingRendering {
     private func update() async {
         revision += 1
         let currentRevision = revision
+        var attempted: DimmingTarget?
         guard state.enabled, trusted() else {
             shutdown()
             setDetail(nil)
@@ -191,6 +192,7 @@ extension DimmingRendering {
             } else if transitionID != nil {
                 setDetail("Switching to the active window.")
             } else if let target {
+                attempted = target
                 try await renderer.show(below: target, intensity: state.intensity)
                 guard currentRevision == revision else { return }
                 setDetail(menuTracking ? "Keeps the background dimmed while the menu is open." :
@@ -199,6 +201,15 @@ extension DimmingRendering {
                 renderer.hide()
                 setDetail("Paused until an active window can be identified.")
             }
+        } catch is DimmingTargetUnavailable {
+            guard currentRevision == revision else { return }
+            renderer.hide()
+            // The window left the screen or its app lost focus (for example while
+            // switching desktops). Forget it; the activation or Space change that
+            // caused this delivers the next window. Never retry ordering here.
+            // A newer window delivered meanwhile is kept.
+            if let attempted, attempted == target { target = nil }
+            setDetail("Paused until an active window can be identified.")
         } catch {
             guard currentRevision == revision else { return }
             renderer.hide()
@@ -254,6 +265,40 @@ enum DimmingOrderValidation {
     }
 }
 
+/// Ordering a window relative to one on another Space makes macOS switch back
+/// to that Space and activate its app. Switching to an app on another desktop
+/// leaves the previous window as the target until focus is read again, so a
+/// target is used only while it is on screen and belongs to the frontmost app.
+/// Accessory apps (menu bar extras) keep the window behind them.
+struct DimmingOrderPreflight: Equatable, Sendable {
+    var targetOwner: pid_t?
+    var targetOnScreen: Bool
+    var frontmostPID: pid_t?
+    var frontmostIsRegular: Bool
+
+    var allowsOrdering: Bool {
+        guard targetOnScreen, let targetOwner, let frontmostPID else { return false }
+        return targetOwner == frontmostPID || !frontmostIsRegular
+    }
+
+    @MainActor static func current(for windowID: CGWindowID) -> DimmingOrderPreflight {
+        let info = (CGWindowListCopyWindowInfo([.optionIncludingWindow], windowID) as? [[String: Any]])?.first {
+            ($0[kCGWindowNumber as String] as? NSNumber)?.uint32Value == windowID
+        }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        return DimmingOrderPreflight(
+            targetOwner: (info?[kCGWindowOwnerPID as String] as? NSNumber).map { pid_t($0.int32Value) },
+            targetOnScreen: (info?[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? false,
+            frontmostPID: frontmost?.processIdentifier,
+            frontmostIsRegular: frontmost?.activationPolicy == .regular)
+    }
+}
+
+/// The target failed `DimmingOrderPreflight`; nothing was ordered.
+struct DimmingTargetUnavailable: LocalizedError {
+    var errorDescription: String? { "The active window is not on the current desktop." }
+}
+
 /// One reusable, click-through window per display, with no animation or blur.
 @MainActor final class DimmingOverlayRenderer: DimmingRendering {
     private var windows: [UInt32: DimmingPanel] = [:]
@@ -283,24 +328,28 @@ enum DimmingOrderValidation {
                 panel.hidesOnDeactivate = false
                 panel.isReleasedWhenClosed = false
                 panel.animationBehavior = .none
-                // Full-screen Spaces accept the panel too, so a display showing
-                // another app full screen is dimmed instead of rejecting ordering.
-                panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle,
-                    .canJoinAllApplications]
+                // Not .fullScreenAuxiliary: joining full-screen Spaces lets
+                // ordering interfere with switching to another desktop.
+                panel.collectionBehavior = [.canJoinAllSpaces, .transient, .ignoresCycle, .canJoinAllApplications]
                 panel.level = .normal
                 windows[id] = panel
                 changed = true
             }
             if panel.frame != screen.frame { panel.setFrame(screen.frame, display: false); changed = true }
             if panel.alphaValue != intensity { panel.alphaValue = intensity }
-            // A panel removed after a failed per-display check is reordered
-            // and validated again, never shown unverified.
-            if !panel.isVisible { changed = true }
+            // A panel removed after a failed per-display check stays hidden
+            // until the target changes; refreshes alone never reorder panels.
             panels.append(panel)
         }
         if !changed {
             if let validation { _ = try await validation.value }
             return
+        }
+        let preflight = DimmingOrderPreflight.current(for: target.windowID)
+        guard preflight.allowsOrdering else {
+            dimmingLog.notice("Skipped ordering below \(target.windowID): owner=\(preflight.targetOwner.map { String($0) } ?? "none", privacy: .public) onScreen=\(preflight.targetOnScreen) frontmost=\(preflight.frontmostPID.map { String($0) } ?? "none", privacy: .public)")
+            hide()
+            throw DimmingTargetUnavailable()
         }
         for panel in panels { panel.order(.below, relativeTo: Int(target.windowID)) }
         revision += 1
